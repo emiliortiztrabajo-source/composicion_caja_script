@@ -1,0 +1,368 @@
+import re
+import tempfile
+from pathlib import Path
+from datetime import datetime, date, time
+import tkinter as tk
+from tkinter import filedialog, messagebox
+
+import openpyxl
+import xlwings as xw
+
+# ============================================================
+# HARD-CODE CTAs "LIBRE"
+# ============================================================
+LIBRE_CTAS = [
+    "Cuenta: 7185-4060/8",
+    "Cuenta: 7185-9716/1",
+    "Cuenta: 7185-9197/2",
+    "Cuenta: 7185-4056/1",
+    "Cuenta: 7185-50640/9",
+    "BCO. HIPOTECARIO 3-083-0000043190-8",
+    "Cuenta: 7185-50675/1",
+    "Cuenta: 7185-4074/5",
+    "Cuenta: 7185-56452/2",
+    "Cuenta: 7185-9590/5",
+    "Cuenta: 7185-9619/9",
+    "NAC 27090027568573",
+]
+LIBRE_CTAS_SET = set(LIBRE_CTAS)
+
+SUFFIX5_SET = set()
+for raw in LIBRE_CTAS_SET:
+    digits = re.sub(r"\D+", "", raw)
+    if len(digits) >= 5:
+        SUFFIX5_SET.add(digits[-5:])
+
+MONTHS_ES = {
+    'ene': 1, 'feb': 2, 'mar': 3, 'abr': 4, 'may': 5, 'jun': 6,
+    'jul': 7, 'ago': 8, 'sep': 9, 'set': 9, 'oct': 10, 'nov': 11, 'dic': 12
+}
+
+# ============================================================
+# FECHAS / NUMEROS
+# ============================================================
+
+def parse_fecha(v):
+    if v is None:
+        return None
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, date):
+        return v
+
+    s = str(v).strip()
+    if not s:
+        return None
+
+    m2 = re.match(r'^(\d{1,2})/(\d{1,2})/(\d{4})$', s)
+    if m2:
+        d = int(m2.group(1)); mon = int(m2.group(2)); y = int(m2.group(3))
+        try:
+            return date(y, mon, d)
+        except Exception:
+            return None
+
+    m3 = re.match(r'^(\d{4})-(\d{1,2})-(\d{1,2})$', s)
+    if m3:
+        y = int(m3.group(1)); mon = int(m3.group(2)); d = int(m3.group(3))
+        try:
+            return date(y, mon, d)
+        except Exception:
+            return None
+
+    m1 = re.match(r'^(\d{1,2})[-/](\w{3})[-/](\d{4})$', s.lower())
+    if m1:
+        d = int(m1.group(1))
+        mon = MONTHS_ES.get(m1.group(2)[:3])
+        y = int(m1.group(3))
+        if mon:
+            try:
+                return date(y, mon, d)
+            except Exception:
+                return None
+
+    return None
+
+def to_excel_date(v):
+    if v is None:
+        return None
+    if isinstance(v, datetime):
+        return v
+    if isinstance(v, date):
+        return datetime.combine(v, time.min)
+    d = parse_fecha(v)
+    if d:
+        return datetime.combine(d, time.min)
+    return v
+
+def to_float_maybe(x):
+    if x is None:
+        return None
+    if isinstance(x, (int, float)):
+        return float(x)
+
+    s = str(x).strip()
+    if not s:
+        return None
+
+    s = s.replace("$", "").replace(" ", "")
+    neg = False
+    if s.startswith("(") and s.endswith(")"):
+        neg = True
+        s = s[1:-1]
+
+    if "," in s:
+        s = s.replace(".", "").replace(",", ".")
+
+    try:
+        val = float(s)
+        if neg:
+            val = -val
+        return val
+    except Exception:
+        return None
+
+def clean_cta(v) -> str:
+    return str(v).strip() if v is not None else ""
+
+def clasificacion_por_cta(cta: str) -> str:
+    return "LIBRE" if clean_cta(cta) in LIBRE_CTAS_SET else ""
+
+# ============================================================
+# LECTURA DESDE CADA "COMPOSICION DIARIA"
+# (lee hoja Movimientos y toma columnas por encabezado)
+# ============================================================
+
+def norm_header(x) -> str:
+    return str(x or "").strip().upper()
+
+def find_header_row(ws, max_scan_rows=60):
+    for r in range(1, min(ws.max_row, max_scan_rows) + 1):
+        vals = [norm_header(ws.cell(r, c).value) for c in range(1, min(ws.max_column, 50) + 1)]
+        present = set(v for v in vals if v)
+        if {"CTA", "FECHA", "DESCRIPCIÓN", "IMPORTE"}.issubset(present):
+            col_map = {}
+            for c, v in enumerate(vals, start=1):
+                if v:
+                    col_map[v] = c
+            return r, col_map
+    return None, None
+
+def read_movimientos_from_comp(xlsx_path: Path) -> list[dict]:
+    wb = openpyxl.load_workbook(xlsx_path, data_only=True)
+    ws = wb["Movimientos"] if "Movimientos" in wb.sheetnames else wb[wb.sheetnames[0]]
+
+    header_row, col_map = find_header_row(ws)
+    if not header_row:
+        raise ValueError(f"No encontré encabezados en {xlsx_path.name}.")
+
+    def col(name): return col_map.get(name)
+
+    c_cta = col("CTA")
+    c_fec = col("FECHA")
+    c_des = col("DESCRIPCIÓN")
+    c_imp = col("IMPORTE")
+    c_sal = col("SALDO")
+
+    out = []
+    for r in range(header_row + 1, ws.max_row + 1):
+        cta = ws.cell(r, c_cta).value if c_cta else None
+        fec = ws.cell(r, c_fec).value if c_fec else None
+        des = ws.cell(r, c_des).value if c_des else None
+        imp = ws.cell(r, c_imp).value if c_imp else None
+        sal = ws.cell(r, c_sal).value if c_sal else None
+
+        if (cta is None or str(cta).strip() == "") and des is None and imp is None and sal is None and fec is None:
+            continue
+
+        out.append({
+            "CTA": clean_cta(cta),
+            "Fecha": parse_fecha(fec) or fec,
+            "Descripción": str(des).strip() if des else "",
+            "Importe": imp,
+            "Saldo": sal,
+            "_origen": xlsx_path.name
+        })
+
+    return out
+
+# ============================================================
+# OUTPUT: crear composición mensual desde cero (misma tabla)
+# ============================================================
+
+def create_output_workbook(out_path: Path):
+    app = xw.App(visible=False, add_book=True)
+    app.display_alerts = False
+    app.screen_updating = False
+    try:
+        wb = app.books.add()
+
+        # borrar hojas default
+        while len(wb.sheets) > 0:
+            try:
+                wb.sheets[0].delete()
+            except Exception:
+                break
+
+        sh = wb.sheets.add("Movimientos")
+
+        headers = ["CLASIFICACION", "CTA", "Fecha", "Descripción", "Importe", "Saldo", "cargar"]
+        sh.range("A1").value = headers
+        sh.range("A2:G2").value = [""] * 7
+
+        lo = sh.api.ListObjects.Add(1, sh.range("A1").api, None, 1)
+        lo.Name = "TablaMovs"
+        lo.TableStyle = "TableStyleMedium2"
+        lo.Resize(sh.range("A1:G2").api)
+
+        # anchos
+        sh.range("A:A").column_width = 16
+        sh.range("B:B").column_width = 28
+        sh.range("C:C").column_width = 18
+        sh.range("D:D").column_width = 55
+        sh.range("E:F").column_width = 16
+        sh.range("G:G").column_width = 10
+
+        wb.save(str(out_path))
+        wb.close()
+    finally:
+        app.quit()
+
+def get_table(sheet: xw.Sheet):
+    lo = sheet.api.ListObjects
+    if lo.Count == 0:
+        return None
+    return lo.Item(1)
+
+# ============================================================
+# MAIN
+# ============================================================
+
+def main():
+    root = tk.Tk()
+    root.withdraw()
+
+    messagebox.showinfo(
+        "Unificador mensual",
+        "Seleccioná MUCHAS composiciones diarias (.xlsx) y las uno en una sola composición mensual."
+    )
+    files = filedialog.askopenfilenames(
+        title="Elegir composiciones diarias (varias)",
+        filetypes=[("Excel", "*.xlsx")]
+    )
+    if not files:
+        return
+
+    paths = [Path(p) for p in files]
+
+    suggested = f"CAJA ACTUALIZADA INGRESOS MES {date.today().strftime('%d-%m-%Y')}.xlsx"
+    out_file = filedialog.asksaveasfilename(
+        title="Guardar composición mensual",
+        defaultextension=".xlsx",
+        initialfile=suggested,
+        filetypes=[("Excel", "*.xlsx")]
+    )
+    if not out_file:
+        return
+
+    out_path = Path(out_file)
+
+    try:
+        # 1) leer todo
+        all_rows = []
+        for p in paths:
+            all_rows.extend(read_movimientos_from_comp(p))
+        if not all_rows:
+            raise ValueError("No encontré filas para unificar.")
+
+        # 2) crear output
+        create_output_workbook(out_path)
+
+        # 3) cargar con xlwings y aplicar colores
+        app = xw.App(visible=False, add_book=False)
+        app.display_alerts = False
+        app.screen_updating = False
+
+        old_autofill = app.api.AutoCorrect.AutoFillFormulasInLists
+        app.api.AutoCorrect.AutoFillFormulasInLists = False
+
+        try:
+            wb = app.books.open(str(out_path), update_links=False)
+            sh = wb.sheets["Movimientos"]
+            lo = get_table(sh)
+            if lo is None:
+                raise ValueError("No encontré tabla en el output.")
+
+            col_index = {}
+            for i in range(1, lo.ListColumns.Count + 1):
+                col_index[str(lo.ListColumns(i).Name).strip()] = i
+
+            # borrar dummy
+            for i in range(lo.ListRows.Count, 0, -1):
+                lo.ListRows(i).Delete()
+
+            # cargar filas
+            for r in all_rows:
+                lo.ListRows.Add()
+                idx = lo.ListRows.Count
+                row_rng = lo.ListRows(idx).Range
+
+                cta = clean_cta(r["CTA"])
+                desc = r["Descripción"] or ""
+
+                row_rng.Cells(1, col_index["CLASIFICACION"]).Value = clasificacion_por_cta(cta)
+                row_rng.Cells(1, col_index["CTA"]).Value = cta
+                row_rng.Cells(1, col_index["Fecha"]).Value = to_excel_date(r["Fecha"])
+                row_rng.Cells(1, col_index["Descripción"]).Value = desc
+                row_rng.Cells(1, col_index["Importe"]).Value = r["Importe"]
+                row_rng.Cells(1, col_index["Saldo"]).Value = r["Saldo"]
+                row_rng.Cells(1, col_index["cargar"]).Value = ""
+
+                # limpiar fill
+                for c in range(1, lo.ListColumns.Count + 1):
+                    row_rng.Cells(1, c).Font.ColorIndex = -4105
+                    row_rng.Cells(1, c).Interior.Pattern = -4142
+
+                # rojo reglas
+                make_red = False
+                imp_val = to_float_maybe(r["Importe"])
+                if imp_val is not None and imp_val < 0:
+                    make_red = True
+                if desc and "FONDO COMUN DE INVERSION" in desc.upper():
+                    make_red = True
+                if SUFFIX5_SET and desc:
+                    runs = re.findall(r"\d+", desc)
+                    if any(len(run) >= 5 and run[-5:] in SUFFIX5_SET for run in runs):
+                        make_red = True
+
+                if make_red:
+                    for c in range(1, lo.ListColumns.Count + 1):
+                        row_rng.Cells(1, c).Font.Color = 255
+
+            # Total abajo en Importe que respeta filtros
+            lo.ShowTotals = True
+            lo.TotalsRowRange.Cells(1, col_index["Descripción"]).Value = "TOTAL"
+            lo.TotalsRowRange.Cells(1, col_index["Importe"]).Formula = "=SUBTOTAL(109,TablaMovs[Importe])"
+
+            app.api.Calculate()
+            wb.save()
+            wb.close()
+
+        finally:
+            try:
+                app.api.AutoCorrect.AutoFillFormulasInLists = old_autofill
+            except Exception:
+                pass
+            app.quit()
+
+        messagebox.showinfo(
+            "OK",
+            f"Listo.\nArchivos: {len(paths)}\nFilas: {len(all_rows)}"
+        )
+
+    except Exception as e:
+        messagebox.showerror("Error", str(e))
+
+
+if __name__ == "__main__":
+    main()
