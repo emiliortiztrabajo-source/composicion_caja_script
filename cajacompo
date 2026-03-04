@@ -1,0 +1,545 @@
+import re
+import tempfile
+from pathlib import Path
+from datetime import datetime, date, time
+import tkinter as tk
+from tkinter import filedialog, messagebox
+
+import openpyxl
+import xlwings as xw
+
+# ============================================================
+# CONFIG
+# ============================================================
+
+CTA_NACION = "NAC 27090027568573"
+CTA_HIPOTECARIO = "BCO. HIPOTECARIO 3-083-0000043190-8"
+
+# HARD-CODE CTAs "LIBRE"
+LIBRE_CTAS = [
+    "Cuenta: 7185-4060/8",
+    "Cuenta: 7185-9716/1",
+    "Cuenta: 7185-9197/2",
+    "Cuenta: 7185-4056/1",
+    "Cuenta: 7185-50640/9",
+    "BCO. HIPOTECARIO 3-083-0000043190-8",
+    "Cuenta: 7185-50675/1",
+    "Cuenta: 7185-4074/5",
+    "Cuenta: 7185-56452/2",
+    "Cuenta: 7185-9590/5",
+    "Cuenta: 7185-9619/9",
+    "NAC 27090027568573",
+]
+LIBRE_CTAS_SET = set(LIBRE_CTAS)
+
+# Sufijos últimos 5 dígitos (para regla rojo por descripción)
+SUFFIX5_SET = set()
+for raw in LIBRE_CTAS_SET:
+    digits = re.sub(r"\D+", "", raw)
+    if len(digits) >= 5:
+        SUFFIX5_SET.add(digits[-5:])
+
+MONTHS_ES = {
+    'ene': 1, 'feb': 2, 'mar': 3, 'abr': 4, 'may': 5, 'jun': 6,
+    'jul': 7, 'ago': 8, 'sep': 9, 'set': 9, 'oct': 10, 'nov': 11, 'dic': 12
+}
+
+# ============================================================
+# HELPERS: fecha sugerida para nombre
+# ============================================================
+
+def extract_date_from_filename(p: Path) -> date | None:
+    """
+    Busca fecha en el nombre del archivo, ej:
+      ... 27-02-2026 ...
+      ... 27_02_2026 ...
+      ... 27-02 ...
+    Si no hay año, usa el año actual.
+    """
+    name = p.stem
+
+    # dd-mm-yyyy / dd_mm_yyyy
+    m = re.search(r'(\d{1,2})[.\-_ ](\d{1,2})[.\-_ ](\d{2,4})', name)
+    if m:
+        d = int(m.group(1))
+        mo = int(m.group(2))
+        y = int(m.group(3))
+        if y < 100:
+            y += 2000
+        try:
+            return date(y, mo, d)
+        except Exception:
+            pass
+
+    # dd-mm (sin año) -> año actual
+    m2 = re.search(r'(\d{1,2})[.\-_ ](\d{1,2})', name)
+    if m2:
+        d = int(m2.group(1))
+        mo = int(m2.group(2))
+        y = date.today().year
+        try:
+            return date(y, mo, d)
+        except Exception:
+            pass
+
+    return None
+
+# ============================================================
+# FECHAS
+# ============================================================
+
+def parse_fecha(v):
+    if v is None:
+        return None
+    if isinstance(v, (datetime, date)):
+        return v.date() if isinstance(v, datetime) else v
+
+    s = str(v).strip()
+    if not s:
+        return None
+
+    m1 = re.match(r'^(\d{1,2})[-/](\w{3})[-/](\d{4})$', s.lower())
+    if m1:
+        d = int(m1.group(1))
+        mon = MONTHS_ES.get(m1.group(2)[:3])
+        y = int(m1.group(3))
+        if mon:
+            return date(y, mon, d)
+
+    m2 = re.match(r'^(\d{1,2})/(\d{1,2})/(\d{4})$', s)
+    if m2:
+        d = int(m2.group(1)); mon = int(m2.group(2)); y = int(m2.group(3))
+        return date(y, mon, d)
+
+    m3 = re.match(r'^(\d{4})-(\d{1,2})-(\d{1,2})$', s)
+    if m3:
+        y = int(m3.group(1)); mon = int(m3.group(2)); d = int(m3.group(3))
+        return date(y, mon, d)
+
+    return None
+
+
+def to_excel_date(v):
+    if v is None:
+        return None
+    if isinstance(v, datetime):
+        return v
+    if isinstance(v, date):
+        return datetime.combine(v, time.min)
+    d = parse_fecha(v)
+    if d:
+        return datetime.combine(d, time.min)
+    return v
+
+# ============================================================
+# NUMEROS
+# ============================================================
+
+def to_float_maybe(x):
+    if x is None:
+        return None
+    if isinstance(x, (int, float)):
+        return float(x)
+
+    s = str(x).strip()
+    if not s:
+        return None
+
+    s = s.replace("$", "").replace(" ", "")
+    neg = False
+    if s.startswith("(") and s.endswith(")"):
+        neg = True
+        s = s[1:-1]
+
+    if "," in s:
+        s = s.replace(".", "").replace(",", ".")
+
+    try:
+        val = float(s)
+        if neg:
+            val = -val
+        return val
+    except Exception:
+        return None
+
+
+def clean_cta(v) -> str:
+    return str(v).strip() if v is not None else ""
+
+
+def clasificacion_por_cta(cta: str) -> str:
+    return "LIBRE" if clean_cta(cta) in LIBRE_CTAS_SET else ""
+
+# ============================================================
+# EXCEL PROVINCIA: soporta .xlsx y .xls
+# ============================================================
+
+def convert_xls_to_xlsx(xls_path: Path) -> Path:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="mov_xls_"))
+    out_xlsx = tmp_dir / (xls_path.stem + "__converted.xlsx")
+
+    app = xw.App(visible=False, add_book=False)
+    app.display_alerts = False
+    app.screen_updating = False
+    try:
+        wb = app.books.open(str(xls_path))
+        wb.api.SaveAs(str(out_xlsx), FileFormat=51)  # xlsx
+        wb.close()
+    finally:
+        app.quit()
+
+    return out_xlsx
+
+
+def parse_sheet(ws):
+    header_row = None
+    for r in range(1, ws.max_row + 1):
+        v2 = ws.cell(r, 2).value
+        v3 = ws.cell(r, 3).value
+        if str(v2).strip().upper() == "FECHA" and str(v3).strip().upper().startswith("DESCRIP"):
+            header_row = r
+            break
+    if header_row is None:
+        return []
+
+    cta_val = None
+    for r in range(1, header_row):
+        for c in range(1, 6):
+            v = ws.cell(r, c).value
+            if isinstance(v, str) and "CUENTA" in v.upper():
+                cta_val = re.sub(r'^\s*cuenta\s*:', 'Cuenta:', v.strip(), flags=re.IGNORECASE)
+                break
+        if cta_val:
+            break
+    if not cta_val:
+        return []
+
+    out = []
+    for r in range(header_row + 1, ws.max_row + 1):
+        fecha = ws.cell(r, 2).value
+        desc = ws.cell(r, 3).value
+        importe = ws.cell(r, 4).value
+        saldo = ws.cell(r, 5).value
+
+        if fecha is None and desc is None and importe is None and saldo is None:
+            continue
+
+        f = parse_fecha(fecha)
+        if f is None and (desc is None or str(desc).strip() == ""):
+            continue
+
+        out.append({
+            "CTA": cta_val,
+            "Fecha": f,
+            "Descripción": str(desc).strip() if desc else "",
+            "Importe": importe,
+            "Saldo": saldo
+        })
+    return out
+
+
+def parse_movements_excel(path: Path):
+    p = path
+    if p.suffix.lower() == ".xls":
+        p = convert_xls_to_xlsx(p)
+
+    wb = openpyxl.load_workbook(p, data_only=True)
+    rows = []
+    for sh in wb.sheetnames:
+        rows.extend(parse_sheet(wb[sh]))
+    return rows
+
+# ============================================================
+# PDF PARSERS
+# ============================================================
+
+def _pdf_text_all_pages(pdf_path: Path) -> str:
+    try:
+        import pdfplumber
+        parts = []
+        with pdfplumber.open(str(pdf_path)) as pdf:
+            for page in pdf.pages:
+                parts.append(page.extract_text() or "")
+        return "\n".join(parts)
+    except Exception:
+        pass
+
+    try:
+        import fitz  # PyMuPDF
+        doc = fitz.open(str(pdf_path))
+        out = []
+        for i in range(doc.page_count):
+            out.append(doc.load_page(i).get_text("text"))
+        doc.close()
+        return "\n".join(out)
+    except Exception as e:
+        raise ValueError(f"No pude leer el PDF {pdf_path.name}. Detalle: {e}")
+
+
+def _norm_money_str(s: str):
+    s = s.strip().replace("$", "").replace(" ", "")
+    if not s:
+        return None
+    if "," in s:
+        s = s.replace(".", "").replace(",", ".")
+    try:
+        return float(s)
+    except Exception:
+        return None
+
+
+def parse_pdf_nacion(pdf_path: Path) -> list[dict]:
+    text = _pdf_text_all_pages(pdf_path)
+    rows = []
+    for line in text.splitlines():
+        line = " ".join(line.split())
+        if not re.match(r"^\d{2}/\d{2}/\d{4}\s+", line):
+            continue
+
+        line2 = line.replace("$", "").strip()
+        m = re.match(r"^(\d{2}/\d{2}/\d{4})\s+\d+\s+(.+?)\s+(-?[\d\.\,]+)\s+([\d\.\,]+)$", line2)
+        if not m:
+            continue
+
+        rows.append({
+            "CTA": CTA_NACION,
+            "Fecha": parse_fecha(m.group(1)),
+            "Descripción": m.group(2).strip(),
+            "Importe": _norm_money_str(m.group(3)),
+            "Saldo": _norm_money_str(m.group(4)),
+        })
+    return rows
+
+
+def parse_pdf_hipotecario(pdf_path: Path) -> list[dict]:
+    text = _pdf_text_all_pages(pdf_path)
+    rows = []
+    for line in text.splitlines():
+        line = " ".join(line.split())
+        if not re.match(r"^\d{2}/\d{2}/\d{4}\s+", line):
+            continue
+
+        m = re.match(r"^(\d{2}/\d{2}/\d{4})\s+(.+?)\s+(-?[\d\.\,]+)\s+([\d\.\,]+)$", line)
+        if not m:
+            continue
+
+        rows.append({
+            "CTA": CTA_HIPOTECARIO,
+            "Fecha": parse_fecha(m.group(1)),
+            "Descripción": m.group(2).strip(),
+            "Importe": _norm_money_str(m.group(3)),
+            "Saldo": _norm_money_str(m.group(4)),
+        })
+    return rows
+
+# ============================================================
+# OUTPUT EXCEL
+# ============================================================
+
+def create_output_workbook(out_path: Path):
+    app = xw.App(visible=False, add_book=True)
+    app.display_alerts = False
+    app.screen_updating = False
+    try:
+        wb = app.books.add()
+
+        # borrar hojas default
+        while len(wb.sheets) > 0:
+            try:
+                wb.sheets[0].delete()
+            except Exception:
+                break
+
+        shm = wb.sheets.add("Movimientos")
+        headers = ["CLASIFICACION", "CTA", "Fecha", "Descripción", "Importe", "Saldo", "cargar"]
+        shm.range("A1").value = headers
+        shm.range("A2:G2").value = ["", "", "", "", "", "", ""]
+
+        lo = shm.api.ListObjects.Add(1, shm.range("A1").api, None, 1)
+        lo.Name = "TablaMovs"
+        lo.TableStyle = "TableStyleMedium2"
+        lo.Resize(shm.range("A1:G2").api)
+
+        # anchos
+        shm.range("A:A").column_width = 16
+        shm.range("B:B").column_width = 28
+        shm.range("C:C").column_width = 18
+        shm.range("D:D").column_width = 55
+        shm.range("E:F").column_width = 16
+        shm.range("G:G").column_width = 10
+
+        wb.save(str(out_path))
+        wb.close()
+    finally:
+        app.quit()
+
+
+def get_table(sheet: xw.Sheet):
+    lo = sheet.api.ListObjects
+    if lo.Count == 0:
+        return None
+    return lo.Item(1)
+
+# ============================================================
+# MAIN
+# ============================================================
+
+def main():
+    root = tk.Tk()
+    root.withdraw()
+
+    messagebox.showinfo("Movimientos", "1) Elegí Excel(s) de movimientos Provincia (.xlsx o .xls).")
+    mov_files = filedialog.askopenfilenames(
+        title="Elegir Excel(s) Provincia",
+        filetypes=[("Excel", "*.xlsx *.xls")]
+    )
+    if not mov_files:
+        return
+
+    mov_paths = [Path(p) for p in mov_files]
+
+    # Fecha para el nombre sugerido: primero intento desde el archivo de provincia (el primero)
+    fecha_sugerida = extract_date_from_filename(mov_paths[0]) or date.today()
+    nombre_sugerido = f"CAJA ACTUALIZADA INGRESOS {fecha_sugerida.strftime('%d-%m-%Y')}.xlsx"
+
+    messagebox.showinfo("Movimientos", "2) Elegí PDF Nación (opcional). Cancelar si no querés.")
+    nacion_pdf = filedialog.askopenfilename(title="Elegir PDF Nación", filetypes=[("PDF", "*.pdf")])
+
+    messagebox.showinfo("Movimientos", "3) Elegí PDF Hipotecario (opcional). Cancelar si no querés.")
+    hipotecario_pdf = filedialog.askopenfilename(title="Elegir PDF Hipotecario", filetypes=[("PDF", "*.pdf")])
+
+    messagebox.showinfo("Movimientos", "4) Guardar Excel OUTPUT.")
+    out_file = filedialog.asksaveasfilename(
+        title="Guardar OUTPUT",
+        defaultextension=".xlsx",
+        initialfile=nombre_sugerido,
+        filetypes=[("Excel", "*.xlsx")]
+    )
+    if not out_file:
+        return
+
+    try:
+        out_path = Path(out_file)
+
+        # Crear OUTPUT desde cero
+        create_output_workbook(out_path)
+
+        # Parse inputs
+        new_rows = []
+        for p in mov_paths:
+            new_rows.extend(parse_movements_excel(p))
+
+        if nacion_pdf:
+            new_rows.extend(parse_pdf_nacion(Path(nacion_pdf)))
+        if hipotecario_pdf:
+            new_rows.extend(parse_pdf_hipotecario(Path(hipotecario_pdf)))
+
+        if not new_rows:
+            raise ValueError("No se encontraron movimientos.")
+
+        # Abrir OUTPUT y cargar tabla
+        app = xw.App(visible=False, add_book=False)
+        app.display_alerts = False
+        app.screen_updating = False
+
+        old_autofill = app.api.AutoCorrect.AutoFillFormulasInLists
+        app.api.AutoCorrect.AutoFillFormulasInLists = False
+
+        try:
+            wb = app.books.open(str(out_path), update_links=False)
+            sh = wb.sheets["Movimientos"]
+            lo = get_table(sh)
+            if lo is None:
+                raise ValueError("No encontré la Tabla en la hoja Movimientos.")
+
+            # map columnas
+            col_index = {}
+            for i in range(1, lo.ListColumns.Count + 1):
+                col_index[str(lo.ListColumns(i).Name).strip()] = i
+
+            # borrar filas actuales
+            for i in range(lo.ListRows.Count, 0, -1):
+                lo.ListRows(i).Delete()
+
+            for r in new_rows:
+                lo.ListRows.Add()
+                idx = lo.ListRows.Count
+                row_rng = lo.ListRows(idx).Range
+
+                cta_str = clean_cta(r.get("CTA"))
+                desc_txt = r.get("Descripción", "") or ""
+
+                # Valores
+                row_rng.Cells(1, col_index["CLASIFICACION"]).Value = clasificacion_por_cta(cta_str)
+                row_rng.Cells(1, col_index["CTA"]).Value = cta_str
+                row_rng.Cells(1, col_index["Fecha"]).Value = to_excel_date(r.get("Fecha"))
+                row_rng.Cells(1, col_index["Descripción"]).Value = desc_txt
+                row_rng.Cells(1, col_index["Importe"]).Value = r.get("Importe")
+                row_rng.Cells(1, col_index["Saldo"]).Value = r.get("Saldo")
+                row_rng.Cells(1, col_index["cargar"]).Value = ""
+
+                # limpiar formato (IMPORTANTE: también limpia cualquier "amarillo")
+                for c in range(1, lo.ListColumns.Count + 1):
+                    row_rng.Cells(1, c).Font.ColorIndex = -4105
+                    row_rng.Cells(1, c).Interior.Pattern = -4142  # sin fill
+
+                # rojo si importe < 0
+                imp_val = to_float_maybe(r.get("Importe"))
+                if imp_val is not None and imp_val < 0:
+                    for c in range(1, lo.ListColumns.Count + 1):
+                        row_rng.Cells(1, c).Font.Color = 255
+
+                # rojo si aparece "FONDO COMUN DE INVERSION"
+                if desc_txt and "FONDO COMUN DE INVERSION" in str(desc_txt).upper():
+                    for c in range(1, lo.ListColumns.Count + 1):
+                        row_rng.Cells(1, c).Font.Color = 255
+
+                # rojo si coincide sufijo último 5 con alguna CTA LIBRE
+                if SUFFIX5_SET and desc_txt:
+                    runs = re.findall(r"\d+", str(desc_txt))
+                    if any(len(run) >= 5 and run[-5:] in SUFFIX5_SET for run in runs):
+                        for c in range(1, lo.ListColumns.Count + 1):
+                            row_rng.Cells(1, c).Font.Color = 255
+
+            # ====================================================
+            # TOTAL ABAJO (RESPETA FILTROS)
+            # - SUBTOTAL(109,...) suma solo filas visibles
+            # ====================================================
+            lo.ShowTotals = True
+
+            # Etiqueta TOTAL en Descripción (opcional)
+            try:
+                lo.TotalsRowRange.Cells(1, col_index["Descripción"]).Value = "TOTAL"
+            except Exception:
+                pass
+
+            # En la celda de totales de IMPORTE: SUBTOTAL 109
+            # (así cuando filtres "ingresos", el total se recalcula con lo visible)
+            try:
+                # apunta a la columna de tabla por nombre (más robusto)
+                lo.TotalsRowRange.Cells(1, col_index["Importe"]).Formula = "=SUBTOTAL(109,TablaMovs[Importe])"
+            except Exception:
+                # fallback: usa TotalsCalculation SUM
+                lo.ListColumns(col_index["Importe"]).TotalsCalculation = 1
+
+            # recalcular
+            app.api.Calculate()
+
+            wb.save()
+            wb.close()
+
+        finally:
+            try:
+                app.api.AutoCorrect.AutoFillFormulasInLists = old_autofill
+            except Exception:
+                pass
+            app.quit()
+
+        messagebox.showinfo("OK", f"Listo.\nFilas cargadas: {len(new_rows)}")
+
+    except Exception as e:
+        messagebox.showerror("Error", str(e))
+
+
+if __name__ == "__main__":
+    main()
